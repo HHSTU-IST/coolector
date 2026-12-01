@@ -330,6 +330,43 @@ curl -X POST "http://localhost:8787/api/rooms/<roomId>/uploads?name=%E4%BD%9C%E4
 信封一旦只为一个冷门场景留着，它就会长期躺在主路径上被误用（上一轮协议形态反复的成因）。
 现在前后端都只剩一种传输形态，`X-Relay-Envelope` 不再是任何主路径的一部分。
 
+### 启动方式：本地 Relay + 公网隧道
+
+CI 只发布静态前端；Relay 是有状态服务，必须自行常驻。以本项目实际使用的「本地 Relay + ngrok 固定域名」形态为例：
+
+```bash
+# 1) 本机启动 Relay（读 .env，监听 0.0.0.0:8787）
+node --env-file=.env server/relay-server.js
+
+# 2) 另起隧道（先清代理，否则报 ERR_NGROK_9009）
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+  ngrok http 8787 --domain=<你的固定域名>
+```
+
+启动前须在 `.env` 配好三处，缺一即连不上：
+
+| 配置                     | 作用                                                                 |
+| ------------------------ | -------------------------------------------------------------------- |
+| `RELAY_TOKEN`            | 接收端管理密钥；公网监听非回环地址时必填，否则 Relay 拒绝启动        |
+| `RELAY_ALLOWED_ORIGINS`  | 放行发布页源；**精确匹配**（大小写敏感、不带尾斜杠），改完须重启 Relay |
+| `VITE_RELAY_URL`         | 构建期内联进前端的 Relay 地址，须与隧道域名一致，否则要重新构建并发布 |
+
+验证链路（应分别得到 200 / 204 且回显发布页源）：
+
+```bash
+curl --noproxy '*' https://<你的固定域名>/healthz
+curl --noproxy '*' -X OPTIONS \
+  -H 'Origin: https://<发布页域名>' \
+  -H 'Access-Control-Request-Method: POST' \
+  https://<你的固定域名>/api/rooms
+```
+
+使用时：**接收端**在发布页「公网接收长连接」面板填 Relay 地址与 `RELAY_TOKEN`（只存本机 `localStorage`），
+点「建立长连接」拿到房间号；**发送方**只需同一 Relay 地址 + 房间号，无需密钥。房间号即能力凭据，不要公开张贴。
+
+> 这两条是前台命令启动的进程，会话或机器重启后不会自动恢复，按上面 ①② 重新拉起即可；
+> 只要隧道域名不变，前端无需重新构建或发布。
+
 ### 鉴权模型（重要）
 
 - **接收端**持有管理密钥 `RELAY_TOKEN`：建房、查状态、签发 SSE 票据、删除房间都需要它。
