@@ -11,8 +11,8 @@ const FALLBACK_RELAY_URL = 'http://127.0.0.1:8787'
  * 语义相同——都是「relay 的对外基址」——现已合并为 `shared/relay-base-url.js` 一份实现，
  * 前后端共用。之所以还要这张表，是因为两端**措辞**不同（服务端打启动日志，这里给界面看）。
  *
- * 唯一无法复用该模块的是 CI 门禁 `.github/workflows/deploy.yml` 的 shell `case` 块
- * （语言不同）—— 改判据时它需一并核对。
+ * CI 门禁的 `scripts/check-relay-url.mjs` 直接 import 该共享模块（与两端同一判据），
+ * 改判据时无需另改门禁。
  */
 const RELAY_URL_REASON_MESSAGES: Record<RelayBaseUrlReason, string> = {
   empty: 'Relay 地址不能为空',

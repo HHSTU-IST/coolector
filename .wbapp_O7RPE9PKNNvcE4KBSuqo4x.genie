@@ -1,0 +1,5 @@
+appId: wbapp_O7RPE9PKNNvcE4KBSuqo4x
+name: Coolector 文件收集器
+localDir: D:\GitHub\coolector\dist
+appType: web
+entryHtml: index.html
