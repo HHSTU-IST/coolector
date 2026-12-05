@@ -186,6 +186,21 @@ export function sanitizeStorageFileName(fileName) {
 }
 
 /**
+ * 顶层错误处理能否再写一个响应体。
+ *
+ * SSE 等路径在抛错前可能已经发出响应头；此时再 `writeHead`（哪怕在 catch 内部）
+ * 会抛 ERR_HTTP_HEADERS_SENT，而 catch 内无人接住 → unhandledRejection → 进程退出。
+ * 抽出纯判据便于单测直接断言，不依赖难以复现的 socket 时序。
+ *
+ * @param {{ headersSent?: boolean, writableEnded?: boolean, destroyed?: boolean }} res
+ * @returns {boolean}
+ */
+export function canWriteErrorResponse(res) {
+  return !res.headersSent && !res.writableEnded && !res.destroyed
+}
+
+
+/**
  * HTTP 头值只能是 latin1，中文文件名需按 RFC 6266 用 filename* 携带 UTF-8 百分号编码，
  * 并给一份 ASCII 回退的 filename 供旧客户端使用。
  *
@@ -197,6 +212,9 @@ export function contentDisposition(fileName) {
   const fallback = name
     .replace(/[^\x20-\x7e]+/gu, '_')
     .replaceAll('"', '')
+    // RFC 6266 quoted-string 里反斜杠是转义引导符；不转义会让结尾的 `\"`
+    // 被当成转义引号，破坏 filename 参数边界（filename* 走 encodeURIComponent，安全）。
+    .replaceAll('\\', '\\\\')
 
   return `attachment; filename="${fallback || 'file'}"; filename*=UTF-8''${encodeURIComponent(name)}`
 }
@@ -580,6 +598,7 @@ export function digestName(name, { length = 12 } = {}) {
  * @returns {{
  *   issue: (roomId: string) => string,
  *   consume: (ticket: string | null | undefined, roomId: string) => boolean,
+ *   prune: () => void,
  *   readonly size: number
  * }}
  */
@@ -622,6 +641,9 @@ export function makeTicketStore({ ttlMs = 60_000, now = () => Date.now() } = {})
       tickets.delete(ticket)
       return true
     },
+    /** 清理所有过期票据；供服务端低频定时调用，避免「签发后无人连接」时条目常驻 */
+    prune,
+
     get size() {
       return tickets.size
     }

@@ -327,6 +327,10 @@ export function useRelayReceiver() {
     void refreshRoomState()
   }
 
+  // upload.created 必须串行处理：每个 handler 都要 await details 端点，并发时
+  // details 的返回顺序可能与上传顺序相反，而列表用 unshift 插入 → 展示顺序倒置。
+  let uploadChain: Promise<void> = Promise.resolve()
+
   const handleUploadCreated = async (data: string) => {
     const payload = parseEvent<unknown>(data)
     const { upload, roomId: uploadRoomId } = parseUploadCreatedData(payload.data)
@@ -434,8 +438,11 @@ export function useRelayReceiver() {
             else if (type === 'room.created') handleRoomCreated(data)
             else if (type === 'upload.created') {
               // async handler 里的同步抛错（parseEvent / 字段缺失）会变成 rejected promise，
-              // 不接住就是未处理拒绝；就地收口并告知用户。
-              handleUploadCreated(data).catch((error) => noteBadFrame(type, error))
+              // 不接住就是未处理拒绝；就地收口并告知用户。串行的每一环都已接住错误，
+              // 后续事件不会因前一帧失败而停摆。
+              uploadChain = uploadChain
+                .then(() => handleUploadCreated(data))
+                .catch((error) => noteBadFrame(type, error))
             }
           } catch (error) {
             noteBadFrame(type, error)

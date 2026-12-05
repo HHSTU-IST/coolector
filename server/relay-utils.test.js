@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { DOCX_MIME, buildZip, buildDocumentXml } from '../scripts/lib/docx-fixture.mjs'
 import {
+  canWriteErrorResponse,
   contentDisposition,
   decodeHeaderValue,
   decodeUploadFileName,
@@ -305,6 +306,23 @@ describe('sanitizeStorageFileName', () => {
   })
 })
 
+// H-1 的判别力测试：纯判据，随时可通过「删掉守卫」突变验证会红。
+describe('canWriteErrorResponse', () => {
+  it('响应头已发出时拒绝再写（否则 catch 内 writeHead 会抛 ERR_HTTP_HEADERS_SENT）', () => {
+    expect(canWriteErrorResponse({ headersSent: true })).toBe(false)
+  })
+
+  it('已结束或已销毁的响应同样拒绝再写', () => {
+    expect(canWriteErrorResponse({ writableEnded: true })).toBe(false)
+    expect(canWriteErrorResponse({ destroyed: true })).toBe(false)
+  })
+
+  it('正常响应允许写错误响应', () => {
+    expect(canWriteErrorResponse({})).toBe(true)
+    expect(canWriteErrorResponse({ headersSent: false, writableEnded: false, destroyed: false })).toBe(true)
+  })
+})
+
 describe('contentDisposition', () => {
   it('中文名用 filename* 编码并给 ASCII 回退', () => {
     const header = contentDisposition('张三.md')
@@ -315,6 +333,12 @@ describe('contentDisposition', () => {
   it('纯 ASCII 名原样回退', () => {
     const header = contentDisposition('report.md')
     expect(header).toContain('filename="report.md"')
+  })
+
+  it('反斜杠在 quoted-string 回退里必须转义（否则结尾 \\" 会破坏参数边界）', () => {
+    const header = contentDisposition('report\\')
+    expect(header).toContain('filename="report\\\\"')
+    expect(header).toContain(`filename*=UTF-8''${encodeURIComponent('report\\')}`)
   })
 })
 
@@ -649,6 +673,18 @@ describe('makeTicketStore', () => {
 
     current = 200
     expect(store.consume(ticket, 'room-a')).toBe(false)
+    expect(store.size).toBe(0)
+  })
+
+  it('prune 可清理未被消费的过期票据（签发后无人连接也不常驻）', () => {
+    let current = 0
+    const store = makeTicketStore({ ttlMs: 100, now: () => current })
+    store.issue('room-a')
+    store.issue('room-b')
+    expect(store.size).toBe(2)
+
+    current = 200
+    store.prune()
     expect(store.size).toBe(0)
   })
 

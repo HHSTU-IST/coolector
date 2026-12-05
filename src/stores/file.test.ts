@@ -57,6 +57,28 @@ describe('addFile', () => {
     const extra = new File(['x'], 'extra.md', { type: 'text/markdown' })
     await expect(store.addFile(extra)).rejects.toThrow()
   })
+
+  // 定点突变：去掉 pendingAdds 预占后，两个并发 addFile 都读到旧的 files.length 而通过。
+  it('并发入列不会穿过条数上限（条数预占必须在 await 之前）', async () => {
+    const store = useFileStore()
+    for (let i = 0; i < MAX_FILES - 1; i++) {
+      await store.addFile(fakeFile(`f${i}.md`, 1))
+    }
+
+    const release: Array<() => void> = []
+    const deferred = fakeFile('deferred.md', 1, () => new Promise<ArrayBuffer>((resolve) => {
+      release.push(() => resolve(new ArrayBuffer(0)))
+    }))
+    const first = store.addFile(deferred)
+    const second = store.addFile(fakeFile('second.md', 1))
+
+    expect(release).toHaveLength(1)
+    release[0]?.()
+    const settled = await Promise.allSettled([first, second])
+
+    expect(settled.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(store.files.length).toBe(MAX_FILES)
+  })
 })
 
 /**
@@ -150,5 +172,12 @@ describe('中继文件的体积记账', () => {
     store.upsertRelayFile(relayFile('u1', 2048))
     store.upsertRelayFile(relayFile('u1', 2048))
     expect(store.usedBytes).toBe(2048)
+  })
+
+  it('异常 size 差量不得把总量记成负数', () => {
+    const store = useFileStore()
+    store.upsertRelayFile(relayFile('u1', 2048))
+    store.upsertRelayFile(relayFile('u1', -4096))
+    expect(store.usedBytes).toBe(0)
   })
 })

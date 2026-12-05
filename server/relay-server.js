@@ -1,6 +1,8 @@
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { readFile, rm } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { readFile, rm, stat } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
 import {
   contentDisposition,
   decodeUploadFileName,
@@ -8,6 +10,7 @@ import {
   digestName,
   isLoopbackHost,
   isWeakRoomId,
+  canWriteErrorResponse,
   limitUploadName,
   normalizeIsoDate,
   sanitizeMimeType,
@@ -393,17 +396,20 @@ async function handleDownload(req, res, room, uploadId, query) {
 
   const download = query.get('download')
   if (download === '1') {
-    // 正文落盘后内存不留副本（见 handleUpload），下载一律从磁盘读回
-    const buffer = await readFile(requireStoragePath(upload))
+    // 流式下载：旧写法 readFile 把整份文件读进内存，N 个并发下载就是 N×文件体积。
+    // 先 stat 拿 Content-Length（此时尚未发头，ENOENT 仍能正确映射成 404），
+    // 再 pipeline 直接把磁盘流接到响应上，内存占用降为常量。
+    const storagePath = requireStoragePath(upload)
+    const fileStat = await stat(storagePath)
     res.writeHead(200, {
       ...headers,
       'Content-Type': upload.mimeType,
       // 下载是附件语义：加 nosniff 防止浏览器把内容按上传者声明的类型嗅探渲染
       'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': contentDisposition(upload.name),
-      'Content-Length': buffer.length
+      'Content-Length': fileStat.size
     })
-    res.end(buffer)
+    await pipeline(createReadStream(storagePath), res)
     return
   }
 
@@ -435,13 +441,29 @@ async function handleDownload(req, res, room, uploadId, query) {
  */
 function handleEvents(req, res, room) {
   closeReceiver(room)
-  sendSseHeaders(res, corsHeaders(req))
 
+  // 顺序至关重要：heartbeat 与 close 监听都必须在任何可能抛错的写之前就位。
+  // 旧写法把 req.on('close') 放在 sendSseHeaders / ready 帧 / 重放循环之后，
+  // 任一步抛错都会让监听器永不注册 → heartbeat 定时器泄漏，且错误冒泡到顶层 catch。
   const heartbeat = setInterval(() => {
     if (!res.writableEnded) {
-      res.write(': heartbeat\n\n')
+      try {
+        res.write(': heartbeat\n\n')
+      } catch {
+        // 连接已断；close 监听器会清掉定时器。此处不能再抛，否则定时回调里的
+        // 未捕获异常会直接终止整个 relay 进程。
+      }
     }
   }, 15000)
+
+  req.on('close', () => {
+    clearInterval(heartbeat)
+    if (room.receiver?.res === res) {
+      room.receiver = null
+    }
+  })
+
+  sendSseHeaders(res, corsHeaders(req))
 
   room.receiver = { res, heartbeat }
   room.stats.receiverConnections += 1
@@ -458,21 +480,25 @@ function handleEvents(req, res, room) {
     }
   })
 
+  // peek 语义：先写出成功再出队。旧写法先 shift() 再 write，写失败时事件已从
+  // 有界队列永久消失；前端不做 Last-Event-ID 断点续传，那条作业通知就再也不会到达。
   while (room.queue.length > 0 && res.writable && res.writableLength <= SSE_MAX_BUFFERED_BYTES) {
-    // 背压上界内的部分先重放；超出即停，未发的仍留在队列里，等接收端下一次重连再续
-    const event = room.queue.shift()
-    // 上面的 length > 0 已保证非空；这行只为把类型从 `… | undefined` 收窄，不改变运行时行为
+    const event = room.queue[0]
     if (!event) break
-    writeSseFrame(res, event.type, event)
+    try {
+      writeSseFrame(res, event.type, event)
+    } catch (error) {
+      auditLog('receiver_replay_failed', {
+        roomId: room.id,
+        message: error instanceof Error ? error.message : String(error)
+      })
+      // 事件留在队首，等下次重连重放；立刻断开连接避免继续向坏 socket 写
+      closeReceiver(room)
+      break
+    }
+    room.queue.shift()
     room.stats.eventsDelivered += 1
   }
-
-  req.on('close', () => {
-    clearInterval(heartbeat)
-    if (room.receiver?.res === res) {
-      room.receiver = null
-    }
-  })
 }
 
 /**
@@ -627,6 +653,14 @@ const server = createServer(async (req, res) => {
     // 只记 pathname：完整 req.url 会带上 SSE 一次性票据（虽然在 URL 里，但没必要落进日志）
     auditLog('request_error', { path: String(req.url ?? '').split('?')[0], message })
 
+    // SSE 等已发出响应头的路径若在中途抛错，绝不能再走下面的 writeJson ——
+    // 再次 writeHead 会抛 ERR_HTTP_HEADERS_SENT，而它发生在 catch 内部无人接住，
+    // 最终变成 unhandledRejection 让整个 relay 进程退出（远程 DoS）。
+    if (!canWriteErrorResponse(res)) {
+      res.destroy()
+      return
+    }
+
     // HttpError 的 message 由本服务自行构造，可安全回传给客户端（400/413/507 等）
     if (error instanceof HttpError) {
       writeJson(res, error.statusCode, { error: error.message }, corsHeaders(req))
@@ -643,6 +677,10 @@ const server = createServer(async (req, res) => {
 
 setInterval(() => {
   const now = Date.now()
+  // 过期票据原先只在 issue() 时清理：签发后长期无连接时条目常驻内存。
+  // 这里低频兜底清理，且 prune 内部不抛错，不会让定时任务变成未处理拒绝。
+  streamTickets.prune()
+
   // 三个限流桶：按来源 IP 的请求计数、按来源 IP 的字节、按房间的字节
   for (const store of [rateBuckets, uploadByteBuckets, roomByteBuckets]) {
     for (const [key, bucket] of store) {

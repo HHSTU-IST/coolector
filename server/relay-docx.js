@@ -20,8 +20,11 @@ import { inflateRawSync } from 'node:zlib'
 /** docx 正文在包内的固定路径 */
 const DOCUMENT_XML_PATH = 'word/document.xml'
 
-/** ZIP 尾部目录记录签名，用于定位 central directory */
-const EOCD_SIGNATURE = 0x06054b50
+/**
+ * ZIP 尾部目录记录签名（0x06054b50 的小端字节序），用于定位 central directory。
+ * Buffer.lastIndexOf 一次定位，比逐字节 readUInt32LE 回溯快一个数量级。
+ */
+const EOCD_SIGNATURE_BYTES = Buffer.from([0x50, 0x4b, 0x05, 0x06])
 
 /** ZIP central directory 条目签名 */
 const CENTRAL_ENTRY_SIGNATURE = 0x02014b50
@@ -67,12 +70,11 @@ export function isDocxMimeType(mimeType, fileName) {
  */
 function findEndOfCentralDirectory(buffer) {
   const minimumOffset = Math.max(0, buffer.length - EOCD_LENGTH - MAX_COMMENT_LENGTH)
+  const maximumOffset = buffer.length - EOCD_LENGTH
+  if (maximumOffset < minimumOffset) return null
 
-  for (let offset = buffer.length - EOCD_LENGTH; offset >= minimumOffset; offset--) {
-    if (buffer.readUInt32LE(offset) === EOCD_SIGNATURE) return offset
-  }
-
-  return null
+  const found = buffer.lastIndexOf(EOCD_SIGNATURE_BYTES, maximumOffset)
+  return found >= minimumOffset ? found : null
 }
 
 /**

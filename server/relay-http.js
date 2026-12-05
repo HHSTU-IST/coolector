@@ -84,6 +84,11 @@ function relayUrl(path) {
  * @returns {boolean}
  */
 function isStreamTicketAuthorized(req, pathname) {
+  // 只有真正会建立 SSE 的 GET 才消费票据。其它方法（POST/PUT/…）在鉴权通过后
+  // 会落到 405 路由，若在此烧票就是「票据被消费但连接未建立」——持票方只需一次
+  // 无关请求就能让接收端随后的合法连接收到 401（定向 DoS）。
+  if (req.method !== 'GET') return false
+
   const match = pathname.match(/^\/api\/rooms\/([^/]+)\/events$/u)
   if (!match) return false
 
@@ -119,11 +124,12 @@ function isPublicUpload(req, pathname) {
  * @returns {void}
  */
 function writeJson(res, statusCode, payload, headers = {}) {
-  const body = JSON.stringify(payload, null, 2)
+  // 先编码成 Buffer：避免 string 被遍历两次（byteLength 一次、res.end 内部再编码一次）。
+  const body = Buffer.from(JSON.stringify(payload, null, 2), 'utf8')
   res.writeHead(statusCode, {
     ...headers,
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body)
+    'Content-Length': body.length
   })
   res.end(body)
 }
@@ -136,9 +142,9 @@ function writeJson(res, statusCode, payload, headers = {}) {
  * @returns {void}
  */
 function writeSseFrame(res, eventName, payload) {
-  res.write(`event: ${eventName}\n`)
-  res.write(`id: ${payload.id}\n`)
-  res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  // 单帧一次 write：三次 write 在 TCP 层可能被拆成三个段，既增加 syscall 也让
+  // 「写到一半抛错」留下半帧。合并后仍是完全相同的 SSE 线格式。
+  res.write(`event: ${eventName}\nid: ${payload.id}\ndata: ${JSON.stringify(payload)}\n\n`)
 }
 
 
@@ -176,7 +182,8 @@ function readBody(req, limit = MAX_BODY_BYTES) {
     })
 
     req.on('end', () => {
-      if (!exceeded) resolve(Buffer.concat(chunks))
+      // 传入已知总长，避免 concat 内部再遍历一次 chunks 求和
+      if (!exceeded) resolve(Buffer.concat(chunks, size))
     })
     req.on('error', (error) => {
       if (!exceeded) reject(error)
@@ -216,18 +223,30 @@ function sendSseHeaders(res, headers = {}) {
  * @returns {boolean}
  */
 function isUploadBytesExceeded(req, roomId, size) {
-  if (MAX_UPLOAD_BYTES_PER_WINDOW > 0) {
-    const ipBucket = takeBucket(uploadByteBuckets, resolveClientIp(req))
+  // 先对两个维度**只读检查**，全部通过后再同步累加。
+  // 旧写法在 IP 桶先扣、房间桶拒绝时直接 return —— 那次请求没有产生上传，
+  // 却已在 IP 桶留下幽灵字节；NAT/反代下同一出口 IP 的其它房间会被连带 429。
+  const checkIp = MAX_UPLOAD_BYTES_PER_WINDOW > 0
+  const checkRoom = MAX_ROOM_BYTES_PER_WINDOW > 0
+
+  /** @type {{ count: number, bytes: number, resetAt: number } | null} */
+  let ipBucket = null
+  /** @type {{ count: number, bytes: number, resetAt: number } | null} */
+  let roomBucket = null
+
+  if (checkIp) {
+    ipBucket = takeBucket(uploadByteBuckets, resolveClientIp(req))
     if (ipBucket.bytes + size > MAX_UPLOAD_BYTES_PER_WINDOW) return true
-    ipBucket.bytes += size
   }
 
-  if (MAX_ROOM_BYTES_PER_WINDOW > 0) {
-    const roomBucket = takeBucket(roomByteBuckets, roomId)
+  if (checkRoom) {
+    roomBucket = takeBucket(roomByteBuckets, roomId)
     if (roomBucket.bytes + size > MAX_ROOM_BYTES_PER_WINDOW) return true
-    roomBucket.bytes += size
   }
 
+  // 两个检查都通过：无 await，扣减同样是原子的
+  if (ipBucket) ipBucket.bytes += size
+  if (roomBucket) roomBucket.bytes += size
   return false
 }
 

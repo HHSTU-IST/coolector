@@ -11,7 +11,7 @@
 
 import { beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { spawn } from 'node:child_process'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -897,6 +897,15 @@ describe('配置校验 fail-closed', () => {
     expect(output).toMatch(/RELAY_TUNING\.RATE_LIMIT_MAX/u)
   }, 20000)
 
+  // 定点突变：把 relay-config.js 的上界判断删掉后，本用例必须变红。
+  // Number.isInteger(1e300) === true —— 只查「>=1」会让 MAX_ROOMS/RATE_LIMIT_MAX
+  // 这类上限静默失效（比较恒为 false），所以上界是 fail-closed 的一部分。
+  it('RELAY_TUNING 超出安全整数范围时拒绝启动（1e300 是整数但会击穿所有上限）', async () => {
+    const { code, output } = await spawnWithEnv({ RELAY_TUNING: JSON.stringify({ RATE_LIMIT_MAX: 1e300 }) })
+    expect(code).toBe(1)
+    expect(output).toMatch(/RELAY_TUNING\.RATE_LIMIT_MAX/u)
+  }, 20000)
+
   it('RELAY_TUNING 不是合法 JSON 时拒绝启动', async () => {
     const { code, output } = await spawnWithEnv({ RELAY_TUNING: '{nope}' })
     expect(code).toBe(1)
@@ -1281,6 +1290,41 @@ describe('建房上限与按房间字节限流', () => {
       await relay.stop()
     }
   }, 30000)
+
+  // 定点突变：把 isUploadBytesExceeded 改回「IP 桶先扣、房间桶拒绝时不回滚」后，本用例必须变红。
+  it('被房间桶拒绝的请求不得污染 IP 桶（否则同出口 IP 的其它房间被误伤）', async () => {
+    const relay = await startRelay({
+      MAX_FILE_BYTES: String(1024 * 1024),
+      MAX_ROOM_UPLOAD_BYTES: String(64 * 1024 * 1024),
+      MAX_TOTAL_UPLOAD_BYTES: String(128 * 1024 * 1024),
+      // IP 窗口刚好容得下两次成功上传，容不下「一次成功 + 一次被房间桶拒绝的幽灵流量」
+      MAX_UPLOAD_BYTES_PER_WINDOW: String(2 * 1024 * 1024),
+      MAX_ROOM_BYTES_PER_WINDOW: String(1 * 1024 * 1024)
+    })
+
+    try {
+      const roomA = await createRoom(relay.baseUrl, 'ghost-byte-a')
+      const roomB = await createRoom(relay.baseUrl, 'ghost-byte-b')
+      // 信封体约 819KB：A 的房间桶一次放得下，第二次越界
+      const payload = envelopeBody({
+        name: 'g.bin',
+        mimeType: 'application/octet-stream',
+        content: Buffer.alloc(600 * 1024, 0x47)
+      })
+      /** @type {(roomId: string) => Promise<Response>} */
+      const send = (roomId) => fetch(`${relay.baseUrl}/api/rooms/${roomId}/uploads`, {
+        method: 'POST', headers: ENVELOPE_HEADERS, body: payload
+      })
+
+      expect((await send(roomA.roomId)).status).toBe(201)
+      expect((await send(roomA.roomId)).status).toBe(429)
+
+      // IP 桶只应计入那次真正成功的上传；房间 B 仍须可用
+      expect((await send(roomB.roomId)).status).toBe(201)
+    } finally {
+      await relay.stop()
+    }
+  }, 30000)
 }, 90000)
 
 describe('房间生命周期', () => {
@@ -1567,6 +1611,42 @@ describe('重启后恢复房间与作业（房间元数据持久化）', () => {
     }
   }, 60000)
 
+  // 定点突变：把 restoreUpload 的 Number.isFinite / MAX_SAFE_INTEGER 判断删掉后，本用例必须变红。
+  // 1e300 是 JSON 合法数字且 Number.isFinite 为 true，但会污染全局配额让全站恒 507。
+  it('坏元数据里的超大 quotaBytes 不污染全局配额', async () => {
+    const first = await startRelay({}, { uploadDir })
+    const room = await createRoom(first.baseUrl, 'restore-bad-quota-room')
+    await fetch(`${first.baseUrl}/api/rooms/${room.roomId}/uploads`, {
+      method: 'POST',
+      headers: ENVELOPE_HEADERS,
+      body: envelopeBody({ name: 'good.md', content: 'hello' })
+    })
+    await first.stop({ keepUploadDir: true })
+
+    const metadataPath = join(uploadDir, room.roomId, 'room.json')
+    const metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
+    metadata.uploads[0].quotaBytes = 1e300
+    await writeFile(metadataPath, JSON.stringify(metadata, null, 2))
+
+    const second = await startRelay({}, { uploadDir })
+    try {
+      const state = await readJson(await fetch(`${second.baseUrl}/api/rooms/${room.roomId}`, { headers: authHeaders }))
+      expect(state.uploadCount).toBe(1)
+      // 回退到磁盘字节，而不是把 1e300 累加进全局配额
+      expect(Number.isFinite(state.storedBytes)).toBe(true)
+      expect(state.storedBytes).toBeLessThan(1024 * 1024)
+
+      const upload = await fetch(`${second.baseUrl}/api/rooms/${room.roomId}/uploads`, {
+        method: 'POST',
+        headers: ENVELOPE_HEADERS,
+        body: envelopeBody({ name: 'after.md', content: 'still works' })
+      })
+      expect(upload.status).toBe(201)
+    } finally {
+      await second.stop()
+    }
+  }, 40000)
+
   it('元数据损坏的目录不被删除也不被恢复（宁可留占用，不可误删）', async () => {
     // 伪造一个「名字像房间、元数据却是半截 JSON」的目录
     const brokenDir = join(uploadDir, 'broken-room-00')
@@ -1719,6 +1799,59 @@ describe('对外 URL 不得受请求头影响（F-001 回归）', () => {
     const payload = JSON.parse(dataLine.slice('data: '.length))
     expect(payload.data.downloadUrl).toMatch(/^\/api\/rooms\//u)
     expect(payload.data.upload.detailsUrl).toMatch(/^\/api\/rooms\//u)
+  })
+
+  // H-1 取证：SSE 帧写到一半被对端 RST 时，请求处理器的 catch 绝不能二次 writeHead
+  // （ERR_HTTP_HEADERS_SENT 在 catch 内无人接住 → unhandledRejection → 进程退出）。
+  it('SSE 连接被原始 socket 强制中断后 relay 仍存活', async () => {
+    const room = await createRoom(relay.baseUrl, 'sse-rst-room')
+    const ticketResponse = await fetch(`${relay.baseUrl}/api/rooms/${room.roomId}/stream-ticket`, {
+      method: 'POST', headers: authHeaders
+    })
+    const { ticket } = await readJson(ticketResponse)
+    const port = Number(new URL(relay.baseUrl).port)
+
+    await new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write(
+          `GET /api/rooms/${room.roomId}/events?ticket=${encodeURIComponent(ticket)} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1\r\nConnection: close\r\n\r\n`
+        )
+      })
+      socket.once('data', () => {
+        socket.destroy()
+        resolve(undefined)
+      })
+      socket.on('error', () => { resolve(undefined) })
+      setTimeout(() => { socket.destroy(); resolve(undefined) }, 3000)
+    })
+
+    await new Promise((resolve) => {
+      setTimeout(() => { resolve(undefined) }, 200)
+    })
+    const health = await fetch(`${relay.baseUrl}/healthz`)
+    expect(health.status).toBe(200)
+  })
+
+  // 定点突变：把 isStreamTicketAuthorized 里的 method 守卫删掉后，本用例必须变红。
+  // 旧行为下 POST /events?ticket=... 会烧掉票据（鉴权通过）再落 405，
+  // 接收端随后用同一张票连接就得到 401 —— 一次无关请求即可定向断掉接收端。
+  it('非 GET 请求不能烧掉 SSE 一次性票据', async () => {
+    const room = await createRoom(relay.baseUrl, 'ticket-method-room')
+    const ticketResponse = await fetch(`${relay.baseUrl}/api/rooms/${room.roomId}/stream-ticket`, {
+      method: 'POST',
+      headers: authHeaders
+    })
+    expect(ticketResponse.status).toBe(201)
+    const { ticket } = await readJson(ticketResponse)
+    const streamUrl = `${relay.baseUrl}/api/rooms/${room.roomId}/events?ticket=${encodeURIComponent(ticket)}`
+
+    const bogus = await fetch(streamUrl, { method: 'POST' })
+    expect(bogus.status).toBe(401)
+
+    // 同一张票必须仍可用于真正的 SSE 连接
+    const frame = await readSseEvent(streamUrl, 'receiver.ready')
+    expect(frame).toContain('event: receiver.ready')
   })
 
   it('仅伪造 X-Forwarded-*（Host 保持真实）也不能影响对外 URL', async () => {

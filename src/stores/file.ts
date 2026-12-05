@@ -87,6 +87,13 @@ export const useFileStore = defineStore('file', () => {
     const selectedFile = ref<FileInfo | null>(null)
 
     /**
+     * 已通过检查、但 `arrayBuffer()` 尚未完成（因而还没进 `files`）的条目数。
+     * 字节维度有同步预占，条数维度过去只有检查：并发调用时两个 Promise 都会读到
+     * 旧的 `files.length` 而同时通过，最终可超过 MAX_FILES。计数必须在 await 前预占。
+     */
+    let pendingAdds = 0
+
+    /**
      * 已入列文件的体积之和（字节），与 `files` 严格同步。
      *
      * 本变量是**唯一**允许改动客户端体积计数的地方（对应服务端的 `relay-state.js`）。
@@ -260,7 +267,7 @@ export const useFileStore = defineStore('file', () => {
             return Promise.reject(new Error(`文件超过 ${formatFileSize(MAX_FILE_SIZE)} 上限：${file.name}`))
         }
 
-        if (files.value.length >= MAX_FILES) {
+        if (files.value.length + pendingAdds >= MAX_FILES) {
             return Promise.reject(new Error(`文件数量已达上限（${MAX_FILES} 个）：${file.name}`))
         }
 
@@ -272,6 +279,7 @@ export const useFileStore = defineStore('file', () => {
 
         // 同步预占：`file.size` 无需读取内容即可得到，因此检查与扣减能完整落在 `await` 之前。
         // 下面的 `arrayBuffer()` 一旦让出控制权，并发的第二个 `addFile` 就会看到已扣减的计数。
+        pendingAdds += 1
         usedBytes.value += file.size
 
         return file.arrayBuffer().then((buffer) => {
@@ -304,10 +312,12 @@ export const useFileStore = defineStore('file', () => {
             }
 
             files.value.push(fileInfo)
+            pendingAdds -= 1
             return fileInfo
         }).catch((error: unknown) => {
             // 入列失败须回滚预占，否则计数会随失败次数单调偏离真实占用（铁律 14 的回滚要求）
-            usedBytes.value -= file.size
+            pendingAdds -= 1
+            usedBytes.value = Math.max(usedBytes.value - file.size, 0)
             throw error
         })
     }
@@ -342,8 +352,9 @@ export const useFileStore = defineStore('file', () => {
                 hasTextContent,
                 createdAt: existing.metadata.createdAt
             })
-            // 同一 uploadId 可能被重复 upsert（SSE 重连补发），按差值调整而非重复累加
-            usedBytes.value += file.size - existing.size
+            // 同一 uploadId 可能被重复 upsert（SSE 重连补发），按差值调整而非重复累加。
+            // clamp 到 0：服务端若返回不一致的 size（元数据被篡改），不允许总量变成负数。
+            usedBytes.value = Math.max(usedBytes.value + file.size - existing.size, 0)
             existing.size = file.size
             existing.type = file.type
             existing.lastModified = normalizedLastModified

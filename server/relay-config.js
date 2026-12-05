@@ -188,8 +188,10 @@ function parseTuning(raw) {
   const overrides = {}
   for (const [key, value] of Object.entries(parsed)) {
     const min = TUNING_ZERO_ALLOWED.has(key) ? 0 : 1
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
-      console.error(`[relay] 拒绝启动：RELAY_TUNING.${key} 必须是 ≥${min} 的整数，当前值为 ${JSON.stringify(value)}。`)
+    // Number.isInteger(1e300) === true：没有上界时 `{"MAX_ROOMS":1e300}` 能通过校验，
+    // 之后所有上限比较恒为 false，fail-closed 形同虚设。与 parsePositiveInt 的口径对齐。
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > Number.MAX_SAFE_INTEGER) {
+      console.error(`[relay] 拒绝启动：RELAY_TUNING.${key} 必须是 ${min}..${Number.MAX_SAFE_INTEGER} 的整数，当前值为 ${JSON.stringify(value)}。`)
       process.exit(1)
     }
     overrides[key] = value
